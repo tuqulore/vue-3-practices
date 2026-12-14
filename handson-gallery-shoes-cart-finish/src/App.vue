@@ -8,7 +8,7 @@ const shoesData = ref([]);
 const cart = ref([]);
 const showCart = ref(false);
 const addCart = (item) => {
-  cart.value.push(item.value);
+  cart.value.push(item);
 };
 const load = async () => {
   const response = await fetch("/json/shoes.json");

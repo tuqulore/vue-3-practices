@@ -1,0 +1,102 @@
+name: CI
+on:
+  push:
+  # format の自動コミット後に dispatch ジョブがこのワークフロー自身を起動するために必要
+  workflow_dispatch:
+# dispatch ジョブが起動した実行 (workflow_dispatch) は、dispatch 元の実行をキャンセルせず終了を待つ。
+# dispatch された実行は、その後の push による実行にはキャンセルされる (古いコミットに対する実行のため)。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+jobs:
+  ci:
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    outputs:
+      pushed: ${{ steps.format.outputs.pushed }}
+    steps:
+      - uses: tuqulore/.github/setup@ee099da21f64f1d7db9cd3aed44762d1b90268aa # main
+      - run: pnpm build
+      - run: pnpm lint
+      - uses: tuqulore/.github/format@ee099da21f64f1d7db9cd3aed44762d1b90268aa # main
+        id: format
+
+  # GITHUB_TOKEN による push では他のワークフローが起動しないため、format の自動コミットに対して
+  # このワークフロー自身を workflow_dispatch で起動し、必須チェックを付ける。
+  # actions: write は依存パッケージのコードを実行しないこのジョブだけに渡す。
+  # workflow_dispatch で起動された実行からは再度 dispatch しない (無限ループ防止)。
+  dispatch:
+    needs: ci
+    if: >-
+      needs.ci.outputs.pushed == 'true' &&
+      github.event_name != 'workflow_dispatch' &&
+      github.ref_type == 'branch'
+    runs-on: ubuntu-26.04
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch this workflow for the format commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          # github.workflow_ref は "owner/repo/.github/workflows/ci.yml@refs/heads/main" の形式
+          WORKFLOW_PATH="${WORKFLOW_REF%%@refs/*}"
+          gh workflow run "${WORKFLOW_PATH##*/}" --repo "${REPOSITORY}" --ref "${BRANCH}"
+
+  # workflow_dispatch で起動した実行のチェックは PR のチェックとして扱われないため、
+  # 実行結果を commit status (context: ci) として対象コミットに付け、ruleset の必須チェック ci を満たす。
+  # statuses: write は依存パッケージのコードを実行しないジョブだけに渡す
+  # (ci ジョブに渡すと、侵害された依存パッケージが任意のコミットに成功の status を付けられてしまう)。
+  status-pending:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-26.04
+    permissions:
+      statuses: write
+    steps:
+      - name: Report pending ci status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh api --method POST "repos/${REPOSITORY}/statuses/${SHA}" \
+            -f state=pending \
+            -f context=ci \
+            -f description="Running (workflow_dispatch)" \
+            -f target_url="${TARGET_URL}"
+
+  status:
+    needs:
+      - ci
+      - status-pending
+    # キャンセルされた実行 (後続の push で古くなったコミットなど) では結果を付けない
+    if: >-
+      !cancelled() &&
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-26.04
+    permissions:
+      statuses: write
+    steps:
+      - name: Report ci status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RESULT: ${{ needs.ci.result }}
+          TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ "${RESULT}" = "success" ]; then
+            STATE=success
+          else
+            STATE=failure
+          fi
+          gh api --method POST "repos/${REPOSITORY}/statuses/${SHA}" \
+            -f state="${STATE}" \
+            -f context=ci \
+            -f description="${RESULT} (workflow_dispatch)" \
+            -f target_url="${TARGET_URL}"
