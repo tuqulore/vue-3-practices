@@ -1,0 +1,7 @@
+packages:
+  - "docs"
+  - "handson*"
+  - "practice*"
+allowBuilds:
+  esbuild: false
+  unrs-resolver: false
